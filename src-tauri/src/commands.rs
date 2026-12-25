@@ -435,9 +435,11 @@ pub fn cache_stats() -> crate::cache::CacheStats {
 
 #[tauri::command]
 pub fn cache_set_limit(mb: i64) -> crate::cache::CacheStats {
-    let mb = mb.max(64).min(200_000);
+    // 与设置面板的上限一致（1 TB = 1048576 MB）。之前钳在 200_000，面板填更大的值会被悄悄截断
+    let mb = mb.max(64).min(1_048_576);
     crate::cache::set_limit(mb * 1024 * 1024);
-    crate::cache::evict_if_needed();
+    // 用户主动改上限，同步淘汰完再返回，界面上立刻能看到新的占用
+    crate::cache::evict_now();
     crate::cache::stats()
 }
 

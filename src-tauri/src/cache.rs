@@ -1,14 +1,23 @@
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PIPELINE_VER: u32 = 2;
 pub const THUMB_SIZE: u32 = 400;
 const DEFAULT_LIMIT: i64 = 2 * 1024 * 1024 * 1024;
+/// meta.schema：2 = 已建 (last_hit_at, bytes) 覆盖索引
+const SCHEMA_VER: i64 = 2;
+/// 淘汰时每批删多少行。批次太小锁切换太频繁，太大单次持锁时间变长会卡到正在取图
+const EVICT_BATCH: i64 = 200;
+/// 已用超过上限的 90% 触发淘汰，淘汰到 70%
+const EVICT_HIGH_PCT: i64 = 90;
+const EVICT_LOW_PCT: i64 = 70;
+/// 批与批之间让出锁的间隔
+const EVICT_PAUSE_MS: u64 = 4;
 
 static DB: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
 static CUR_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -30,12 +39,11 @@ fn dir_slot() -> &'static Mutex<Option<PathBuf>> {
     CUR_DIR.get_or_init(|| Mutex::new(None))
 }
 
-
 const MEM_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 struct MemCache {
     map: HashMap<String, Vec<u8>>,
-    order: Vec<String>,
+    order: VecDeque<String>,
     bytes: usize,
 }
 
@@ -45,12 +53,16 @@ static HIT_TICK: AtomicUsize = AtomicUsize::new(0);
 /// 已用字节数（内存计数，-1 表示尚未初始化）。
 /// 存在的唯一理由：避免每次写缓存都去数据库做全表 SUM。
 static TOTAL_BYTES: AtomicI64 = AtomicI64::new(-1);
+/// 缓存上限（字节，0 表示尚未从库里读出来）。淘汰判断只读原子量，不锁库。
+static LIMIT_BYTES: AtomicI64 = AtomicI64::new(0);
+/// 同一时间只允许一个淘汰任务，避免重复删
+static EVICTING: AtomicBool = AtomicBool::new(false);
 
 fn mem() -> &'static Mutex<MemCache> {
     MEM.get_or_init(|| {
         Mutex::new(MemCache {
             map: HashMap::new(),
-            order: Vec::new(),
+            order: VecDeque::new(),
             bytes: 0,
         })
     })
@@ -70,15 +82,14 @@ fn mem_put(key: &str, data: Vec<u8>) {
     }
     let len = data.len();
     m.map.insert(key.to_string(), data);
-    m.order.push(key.to_string());
+    m.order.push_back(key.to_string());
     m.bytes += len;
     if m.bytes > MEM_LIMIT_BYTES {
         let drop_n = (m.order.len() / 4).max(1);
         for _ in 0..drop_n {
-            if m.order.is_empty() {
+            let Some(k) = m.order.pop_front() else {
                 break;
-            }
-            let k = m.order.remove(0);
+            };
             if let Some(v) = m.map.remove(&k) {
                 m.bytes -= v.len();
             }
@@ -115,6 +126,8 @@ fn open_at(dir: &PathBuf) -> Option<Connection> {
     let _ = conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=5000;
+         PRAGMA cache_size=-8000;
          CREATE TABLE IF NOT EXISTS thumb (
            key TEXT PRIMARY KEY,
            data BLOB NOT NULL,
@@ -127,10 +140,41 @@ fn open_at(dir: &PathBuf) -> Option<Connection> {
     Some(conn)
 }
 
+/// 老库（v1）只有 last_hit_at 单列索引。WITHOUT ROWID 表的行把 BLOB 直接内联在记录里，
+/// 只查 bytes 也得顺着溢出页把整张图读一遍：3.6 万行时 SELECT SUM(bytes) 要 4.8 秒，
+/// 而启动后第一次写缓存（切换到一个有未缓存文件的目录）就会卡在这上面，界面表现为转圈好几秒。
+/// v2 换成 (last_hit_at, bytes) 覆盖索引：SUM / COUNT / 取 LRU 候选都变成纯索引扫描（毫秒级）；
+/// 旧索引的 last_hit_at 是新索引的最左前缀，属于冗余，直接删掉减少写入成本。
+/// 迁移只做一次（3.6 万行实测 0.8 秒），由启动时的后台线程完成。
+fn ensure_schema(conn: &Connection) {
+    let ver: i64 = conn
+        .query_row("SELECT v FROM meta WHERE k='schema'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    if ver >= SCHEMA_VER {
+        return;
+    }
+    let r = conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         DROP INDEX IF EXISTS idx_thumb_lru;
+         CREATE INDEX IF NOT EXISTS idx_thumb_meta ON thumb(last_hit_at, bytes);
+         INSERT OR REPLACE INTO meta(k,v) VALUES('schema','2');
+         COMMIT;",
+    );
+    if r.is_err() {
+        let _ = conn.execute_batch("ROLLBACK;");
+    }
+}
+
 fn with_conn<T>(f: impl FnOnce(&Connection) -> T) -> Option<T> {
     let mut g = slot().lock().ok()?;
     if g.is_none() {
-        *g = open_at(&current_dir());
+        let conn = open_at(&current_dir())?;
+        ensure_schema(&conn);
+        *g = Some(conn);
     }
     g.as_ref().map(f)
 }
@@ -150,6 +194,7 @@ pub fn set_dir(dir: &str) -> Result<(), String> {
     }
     // 换库了，已用量计数作废，下次用时重新从新库统计
     TOTAL_BYTES.store(-1, Ordering::Relaxed);
+    LIMIT_BYTES.store(0, Ordering::Relaxed);
     if let Ok(mut g) = dir_slot().lock() {
         *g = Some(p.clone());
     }
@@ -166,6 +211,17 @@ fn get_limit(conn: &Connection) -> i64 {
     .ok()
     .and_then(|s| s.parse::<i64>().ok())
     .unwrap_or(DEFAULT_LIMIT)
+}
+
+/// 上限的内存缓存：淘汰判断的热路径不应该为了读一行 meta 去抢数据库锁
+fn limit_bytes(conn: &Connection) -> i64 {
+    let v = LIMIT_BYTES.load(Ordering::Relaxed);
+    if v > 0 {
+        return v;
+    }
+    let l = get_limit(conn);
+    LIMIT_BYTES.store(l, Ordering::Relaxed);
+    l
 }
 
 pub fn key_for(path: &str, mtime_ms: i64, size: i64) -> String {
@@ -234,7 +290,8 @@ pub fn put_disk_only(key: &str, data: &[u8]) {
     }
 }
 
-/// 已用量：优先读内存计数，未初始化时才查一次库
+/// 已用量：优先读内存计数，未初始化时才查一次库。
+/// 有覆盖索引以后这条 SUM 是纯索引扫描（几万行只要几毫秒），不再是启动卡顿的来源
 fn total_bytes(conn: &Connection) -> i64 {
     let v = TOTAL_BYTES.load(Ordering::Relaxed);
     if v >= 0 {
@@ -247,59 +304,121 @@ fn total_bytes(conn: &Connection) -> i64 {
     t
 }
 
+/// 写缓存之后调用：只读两个原子量就能判断，绝大多数时候连数据库都不碰。
+/// 真到了水位线就把淘汰丢给后台线程——一次淘汰可能要删几万行（几秒到几十秒），
+/// 放在取图/写图的调用链里会把整把数据库锁占死，界面就会「卡一会」。
 pub fn evict_if_needed() -> i64 {
-    // 关键：先用内存计数判断，绝大多数情况根本不碰数据库。
-    // 之前每次写入都跑一次 SELECT SUM(bytes) 全表扫描，串行在一把全局锁后面，
-    // 直接把预生成压到 11 张/秒（占单张成本的一半以上）。
-    let head = with_conn(|conn| (get_limit(conn), total_bytes(conn)));
-    let Some((limit, total)) = head else {
-        return 0;
-    };
-    if total < limit * 90 / 100 {
+    let total = TOTAL_BYTES.load(Ordering::Relaxed);
+    let limit = LIMIT_BYTES.load(Ordering::Relaxed);
+    if total < 0 || limit <= 0 {
         return 0;
     }
+    if total < limit * EVICT_HIGH_PCT / 100 {
+        return 0;
+    }
+    if EVICTING.swap(true, Ordering::SeqCst) {
+        return 0;
+    }
+    std::thread::spawn(|| {
+        evict_run();
+        EVICTING.store(false, Ordering::SeqCst);
+    });
+    0
+}
 
-    let removed = with_conn(|conn| {
-        let target = limit * 70 / 100;
-        let mut removed: i64 = 0;
-        let mut guard = 0;
-        while total - removed > target && guard < 200 {
-            guard += 1;
-            let rows: Vec<(String, i64)> = {
-                let mut stmt = match conn
-                    .prepare("SELECT key, bytes FROM thumb ORDER BY last_hit_at ASC LIMIT 400")
-                {
-                    Ok(s) => s,
-                    Err(_) => break,
-                };
-                let it =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)));
-                match it {
-                    Ok(mapped) => mapped.filter_map(|r| r.ok()).collect(),
-                    Err(_) => break,
-                }
-            };
-            if rows.is_empty() {
-                break;
+/// 分批淘汰：每批一个短事务，删完立刻放锁并稍作停顿。
+/// 正在浏览的取图请求最多只等一批（几十毫秒），不会被整段淘汰堵住。
+/// 返回时已用字节数降到上限的 70% 以下（或表已删空）。
+fn evict_run() {
+    let mut started = false;
+    loop {
+        let mut stop = false;
+        let step = with_conn(|conn| -> i64 {
+            let limit = limit_bytes(conn);
+            if limit <= 0 {
+                stop = true;
+                return 0;
             }
-            for (k, b) in &rows {
-                if conn
-                    .execute("DELETE FROM thumb WHERE key=?1", params![k])
-                    .is_ok()
-                {
-                    removed += b;
+            let total = total_bytes(conn);
+            if !started {
+                if total < limit * EVICT_HIGH_PCT / 100 {
+                    stop = true;
+                    return 0;
                 }
+                started = true;
             }
+            if total <= limit * EVICT_LOW_PCT / 100 {
+                stop = true;
+                return 0;
+            }
+            // 覆盖索引上的求和：不读 BLOB，只扫索引项
+            let removed: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM thumb ORDER BY last_hit_at ASC LIMIT ?1)",
+                    params![EVICT_BATCH],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if removed <= 0 {
+                stop = true;
+                return 0;
+            }
+            if conn.execute_batch("BEGIN IMMEDIATE;").is_err() {
+                stop = true;
+                return 0;
+            }
+            let del = conn.execute(
+                "DELETE FROM thumb WHERE key IN (SELECT key FROM thumb ORDER BY last_hit_at ASC LIMIT ?1)",
+                params![EVICT_BATCH],
+            );
+            if del.is_err() || conn.execute_batch("COMMIT;").is_err() {
+                let _ = conn.execute_batch("ROLLBACK;");
+                stop = true;
+                return 0;
+            }
+            TOTAL_BYTES.fetch_sub(removed, Ordering::Relaxed);
+            removed
+        });
+        match step {
+            Some(n) if n > 0 && !stop => {
+                std::thread::sleep(std::time::Duration::from_millis(EVICT_PAUSE_MS))
+            }
+            _ => break,
         }
-        // 淘汰后重新对齐计数，顺便纠正长期累积的偏差
+    }
+    // 淘汰后对齐一次真实总量（覆盖索引上的 SUM，几毫秒），顺便纠正长期累积的偏差
+    let _ = with_conn(|conn| {
         let real: i64 = conn
-            .query_row("SELECT COALESCE(SUM(bytes),0) FROM thumb", [], |r| r.get(0))
+            .query_row("SELECT COALESCE(SUM(bytes),0) FROM thumb", [], |r| {
+                r.get(0)
+            })
             .unwrap_or(0);
         TOTAL_BYTES.store(real, Ordering::Relaxed);
-        removed
-    })
-    .unwrap_or(0);
-    removed
+    });
+}
+
+/// 同步淘汰（设置面板改上限后用：点完就要看到新的占用）。
+/// 后台淘汰线程在跑时先等它结束，避免两个线程同时删。
+pub fn evict_now() {
+    while EVICTING.swap(true, Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = with_conn(|conn| {
+        let _ = total_bytes(conn);
+        let _ = limit_bytes(conn);
+    });
+    evict_run();
+    EVICTING.store(false, Ordering::SeqCst);
+}
+
+/// 启动时在后台线程里调用：打开库、做一次性索引迁移、读出总量和上限。
+/// 做完这些，界面第一次取图就不用再等迁移和统计。
+pub fn warm_up() {
+    let _ = with_conn(|conn| {
+        let _ = total_bytes(conn);
+        let _ = limit_bytes(conn);
+    });
+    evict_if_needed();
 }
 
 #[derive(Serialize)]
@@ -316,13 +435,19 @@ pub fn stats() -> CacheStats {
     let dir = current_dir().to_string_lossy().to_string();
     let ddir = default_dir().to_string_lossy().to_string();
     let (count, bytes, limit) = with_conn(|conn| {
+        // 两条都是覆盖索引上的扫描，几万行只要几毫秒（之前 SUM 要回表读 BLOB，要 4.8 秒）
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM thumb", [], |r| r.get(0))
             .unwrap_or(0);
         let bytes: i64 = conn
-            .query_row("SELECT COALESCE(SUM(bytes),0) FROM thumb", [], |r| r.get(0))
+            .query_row("SELECT COALESCE(SUM(bytes),0) FROM thumb", [], |r| {
+                r.get(0)
+            })
             .unwrap_or(0);
-        (count, bytes, get_limit(conn))
+        let limit = limit_bytes(conn);
+        // 顺手校准内存计数，消除长期累积的偏差
+        TOTAL_BYTES.store(bytes, Ordering::Relaxed);
+        (count, bytes, limit)
     })
     .unwrap_or((0, 0, DEFAULT_LIMIT));
 
@@ -342,6 +467,7 @@ pub fn set_limit(bytes: i64) {
             params![bytes.to_string()],
         );
     });
+    LIMIT_BYTES.store(bytes, Ordering::Relaxed);
 }
 
 pub fn clear() {

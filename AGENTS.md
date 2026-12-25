@@ -20,9 +20,11 @@ Windows 本地素材浏览器。Tauri 2（Rust 后端）+ React + TypeScript（�
 | --- | --- | --- |
 | `src/App.tsx` | 应用状态与编排：导航栈、筛选、排序、右键菜单、拖放 | 加全局功能、改筛选逻辑 |
 | `src/components/Grid.tsx` | 虚拟滚动、单元格、缩略图触发时机 | 改滚动/加载行为 |
-| `src/components/Settings.tsx` | 设置面板（缓存、预生成、托盘、PS、隐藏后缀） | 加设置项 |
+| `src/components/Settings.tsx` | 设置面板：左侧分类导航（浏览 / 缓存 / 系统）+ 右侧分组行式设置页；`SettingsTab` 类型定义在这 | 加设置项、加分类页 |
 | `src/components/Toolbar.tsx` | 顶栏：面包屑、搜索、字号、时间筛选 | 加顶栏按钮 |
 | `src/components/Sidebar.tsx` | 收藏夹 + 文件夹树 | 改导航树 |
+| `src/components/Icon.tsx` | 统一 SVG 图标集（24 网格、1.75 描边、currentColor） | 加图标（禁止用 emoji 当图标） |
+| `src/lib/hidden.ts` | 隐藏后缀规则：`compileHidden` 支持 `*` / `?` 通配符，`parseHiddenExts` 解析输入 | 改匹配规则 |
 | `src/lib/thumb.ts` | 前端缩略图缓存、并发队列、优先级、剪枝 | 改加载优先级/卡顿 |
 | `src/lib/backend.ts` | 所有 `invoke` 的封装，Electron/Web 兼容层 | 加后端命令（**先加这里**） |
 | `src-tauri/src/commands.rs` | 所有 `#[tauri::command]`、路径打开、PS 启动、.lnk 解析 | 加后端能力 |
@@ -56,9 +58,19 @@ npx tsc --noEmit           :: 只做类型检查，比构建快
 `cache::key_for(path, mtime, size)` 里混入了 `THUMB_SIZE` 和 `PIPELINE_VER`。
 **改动缩略图输出逻辑（尺寸、质量、解码方式）时必须 `PIPELINE_VER += 1`**，否则老缓存不会失效，用户看到的是旧图。
 
-### 4.3 淘汰不能每次写入都做全表 SUM
-`evict_if_needed()` 用 `TOTAL_BYTES: AtomicI64` 做快速判断，只有超过 90% 才真的查库。
-历史教训：早期每写一张都 `SELECT SUM(bytes)`，把预生成从 112 张/秒压到 11 张/秒。
+### 4.3 缓存库：别让任何查询去读 BLOB 列
+`thumb` 是 `WITHOUT ROWID` 表，`data` BLOB 内联在记录尾部，只查 `bytes` 也得把整张图顺着溢出页读一遍——
+3.6 万行 / 667 MB 的库上 `SELECT SUM(bytes)` 要 **4.8 秒**（早期每次启动第一次写缓存都卡在这）。
+现在的约束：
+
+- `idx_thumb_meta (last_hit_at, bytes)` 是**覆盖索引**，`SUM(bytes)` / `COUNT(*)` / 取 LRU 候选都走它（毫秒级）。
+  不要删这个索引，也不要只按 `last_hit_at` 单列建索引（`meta.schema = 2` 记录迁移，`ensure_schema` 自动建）。
+- 上限阈值判断只读 `TOTAL_BYTES` / `LIMIT_BYTES` 两个原子量，不碰数据库。
+- **淘汰必须在后台分批**（`evict_if_needed()` 只负责起线程；`evict_run` 每批 200 行、一个短事务、放锁）。
+  把整段淘汰做成同步循环会把全局 `DB` 锁占死，取图请求全部排队 → 切目录转圈。
+  只有设置面板改上限走 `evict_now()` 同步版本（用户点完要立刻看到结果）。
+- 启动时 `lib.rs` 会起线程调 `cache::warm_up()` 做迁移和统计，别把它挪回界面调用链里。
+- 历史教训：早期每写一张都 `SELECT SUM(bytes)`，把预生成从 112 张/秒压到 11 张/秒。
 
 ### 4.4 缩略图队列：作废必须能被排空
 `src/lib/thumb.ts` 的规则：
@@ -87,10 +99,13 @@ npx tsc --noEmit           :: 只做类型检查，比构建快
 
 ANSI 路径是 **系统代码页（中文系统 GBK）**，必须用 `MultiByteToWideChar(CP_ACP)` 转，不能当 UTF-8。
 
-### 4.6 打开资源管理器用 opener 插件
+### 4.6 单实例：插件必须第一个注册
+`lib.rs` 里 `tauri_plugin_single_instance::init(...)` 排在所有插件最前面。再次启动 exe 时，第二个进程只把参数转交给已运行的实例（哪怕它缩在托盘里）然后立刻退出，回调在**已运行的实例**里执行：`show_main` 恢复窗口 → 解析文件夹参数发 `open-folder`（App.tsx 里有监听）。重复启动**不弹任何提示框**（之前做过 `.notice-card` 说明弹窗，用户要求去掉了），可见反馈就是已有窗口被叫回前台。
+
+### 4.7 打开资源管理器用 opener 插件
 `cmd /C start` 和裸 `explorer /select` 从这个进程调用都不可靠（参数转义 / 无窗口标志干扰）。现在走 `tauri_plugin_opener`，定位到的是**父目录**而不是选中文件（Windows 上选中需要 `SHOpenFolderAndSelectItems`，尚未实现）。
 
-### 4.7 Rust 源码是 CRLF
+### 4.8 Rust 源码是 CRLF
 用脚本批量改 Rust 文件时，`str.index('\n')` 会失败；用 `re` + `\r?\n`，或者直接用 Edit 工具。
 
 ## 5. 怎么验证改动
@@ -124,7 +139,11 @@ await window.__TAURI_INTERNALS__.invoke('list_recursive', { path: 'F:\\x', limit
 
 ## 6. 常见需求改法
 
-**加一个设置项**：`Settings.tsx` 加 UI → 需要持久化就用 `localStorage`（如 `asset-browser.hiddenExts`）→ 若后端需要知道，加命令并在 `App.tsx` 的 effect 里同步。
+**加一个设置项**：`Settings.tsx` 对应页签里加一个 `<Row>` / `<Switch>` → 需要持久化就用 `localStorage`（如 `asset-browser.hiddenExts`）→ 若后端需要知道，加命令并在 `App.tsx` 的 effect 里同步。PS 打开失败会自动跳到 `ps` 页签（`openSettings('ps')`）。
+
+**导航行为**：任何切换文件夹的路径（`goTo` / `goBack` / `goForward` / `goUp` / `openFolder` / `openByPath`）都会把 `recursive` 重置为 false——「含子目录」只是当前目录的临时视图状态。默认排序是 `mtime desc`（并列按名称升序）。
+
+**隐藏后缀**：匹配逻辑在 `src/lib/hidden.ts`，`ext` 是最后一个 `.` 之后的全部小写内容（`hero.c4d@20261225` → `c4d@20261225`），所以 `c4d@*` 能命中。`App.tsx` 里 `filtered` 和 `counts` 必须共用同一个 `hiddenMatch`。
 
 **支持一种新图片格式**：`thumb.rs` 的 `render_image` 里加扩展名映射；`src/lib/types.ts` 的 `IMAGE_EXTS` 同步；记得 `PIPELINE_VER += 1`。
 
@@ -138,5 +157,6 @@ await window.__TAURI_INTERNALS__.invoke('list_recursive', { path: 'F:\\x', limit
 
 - TypeScript：函数组件 + hooks，不用 class；状态尽量放 `App.tsx`，组件保持无副作用
 - Rust：命令函数保持薄，逻辑放模块；错误用 `Result<_, String>` 返回给前端显示
-- CSS：单文件 `src/styles.css`，用 CSS 变量（`--fs` 控制字号缩放、`--text` 系列控制配色）
+- CSS：单文件 `src/styles.css`。设计令牌在 `:root`（表面四层 `--bg/--panel/--surface/--surface-2`、文字 `--text/--text-2/--text-3`、强调色 `--accent`、`--fs` 字号缩放、`--dur/--ease` 过渡）；设置面板固定像素不跟 `--fs` 缩放
+- 图标：一律 `<Icon name="..." />`（`Icon.tsx`），不写内联 SVG、不用 emoji 当图标
 - 注释写「为什么」，不写「做了什么」

@@ -96,8 +96,14 @@ export function Preview({ entry, onClose }: Props) {
       </div>
 
       <div className="preview-hint">
-        <span>空格 / Esc 关闭</span>
-        <span>← → 切换</span>
+        <span>
+          <kbd className="kbd">空格</kbd>
+          <kbd className="kbd">Esc</kbd> 关闭
+        </span>
+        <span>
+          <kbd className="kbd">←</kbd>
+          <kbd className="kbd">→</kbd> 切换
+        </span>
       </div>
     </div>
   )

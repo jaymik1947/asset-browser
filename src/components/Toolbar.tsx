@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Icon } from './Icon'
 
 interface Crumb {
   name: string
@@ -47,20 +48,6 @@ interface Props {
   dateFrom: string
   dateTo: string
   onDateRange: (from: string, to: string) => void
-}
-
-function Icon({ d }: { d: string }) {
-  return (
-    <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-      <path
-        d={d}
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
 }
 
 export function Toolbar({
@@ -134,114 +121,78 @@ export function Toolbar({
   }
 
   const customPct = Math.round(fontScale * 100)
+  const dateActive = !!(dateFrom || dateTo)
+
+  const dayStr = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  const presets = (() => {
+    const now = new Date()
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    const ago = (n: number) => {
+      const d = new Date(today)
+      d.setDate(d.getDate() - n)
+      return d
+    }
+    return [
+      { label: '今天', from: dayStr(today), to: dayStr(today) },
+      { label: '近 7 天', from: dayStr(ago(6)), to: dayStr(today) },
+      { label: '近 30 天', from: dayStr(ago(29)), to: dayStr(today) },
+      { label: '今年', from: dayStr(new Date(today.getFullYear(), 0, 1)), to: dayStr(today) },
+    ]
+  })()
 
   return (
-    <div className="toolbar">
-      <button
-        className="nav-btn"
-        onClick={onToggleSidebar}
-        title="显示/隐藏侧栏 (Ctrl+B)"
-        style={{ opacity: sidebarOpen ? 1 : 0.5 }}
-      >
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-          <rect x="1.5" y="2.5" width="13" height="11" rx="2.2" stroke="currentColor" strokeWidth="1.3" />
-          <path d="M6 2.5v11" stroke="currentColor" strokeWidth="1.3" />
-        </svg>
-      </button>
-
-      <button className="nav-btn" onClick={onBack} disabled={!canBack} title="后退 (Alt+← / 侧键)">
-        <Icon d="M10 3.5L5.5 8L10 12.5" />
-      </button>
-
-      <button className="nav-btn" onClick={onForward} disabled={!canForward} title="前进 (Alt+→ / 侧键)">
-        <Icon d="M6 3.5L10.5 8L6 12.5" />
-      </button>
-
-      <button className="nav-btn" onClick={onUp} disabled={!canUp} title="上级目录 (Backspace)">
-        <Icon d="M8 12.5V4M8 4L4.5 7.5M8 4l3.5 3.5" />
-      </button>
-
-      <div className="crumbs">
-        {stack.map((n, i) => {
-          const last = i === stack.length - 1
-          return (
-            <span key={n.path + i} className="crumb-wrap">
-              {i > 0 && <span className="crumb-sep">/</span>}
-              <button
-                className={`crumb${last ? ' last' : ''}`}
-                onClick={() => !last && onCrumb(i)}
-                title={n.path}
-                disabled={last}
-              >
-                {n.name}
-              </button>
-            </span>
-          )
-        })}
-      </div>
-
-      <div className="spacer" />
-
-      <label className="check" title="显示当前目录及其所有子目录下的文件">
-        <input type="checkbox" checked={recursive} onChange={onToggleRecursive} />
-        <span>含子目录</span>
-      </label>
-
-      <div className="font-wrap" ref={dateRef}>
+    <header className="toolbar">
+      <div className="tb-group">
         <button
-          className={`nav-btn${dateOpen ? ' active' : ''}`}
-          onClick={() => setDateOpen((v) => !v)}
-          title="按修改时间筛选"
-          style={{ position: 'relative' }}
+          className={`icon-btn${sidebarOpen ? ' on' : ''}`}
+          onClick={onToggleSidebar}
+          title="显示 / 隐藏侧栏 (Ctrl+B)"
+          aria-label="显示或隐藏侧栏"
+          aria-pressed={sidebarOpen}
         >
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-            <rect x="2" y="3.2" width="12" height="10.8" rx="1.8" stroke="currentColor" strokeWidth="1.3" />
-            <path d="M2 6.4h12M5.4 1.8v2.6M10.6 1.8v2.6" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
-          </svg>
-          {(dateFrom || dateTo) && (
-            <span
-              style={{
-                position: 'absolute',
-                top: 5,
-                right: 5,
-                width: 4,
-                height: 4,
-                borderRadius: 2,
-                background: 'var(--accent)',
-              }}
-            />
-          )}
+          <Icon name="panel" size={17} />
         </button>
-
-        {dateOpen && (
-          <div className="popover date-pop">
-            <div className="date-row">
-              <span>开始</span>
-              <input
-                type="date"
-                value={dateFrom}
-                onChange={(e) => onDateRange(e.target.value, dateTo)}
-              />
-            </div>
-            <div className="date-row">
-              <span>截至</span>
-              <input
-                type="date"
-                value={dateTo}
-                onChange={(e) => onDateRange(dateFrom, e.target.value)}
-              />
-            </div>
-            <div className="date-foot">
-              <span className="date-hint">留空表示不限</span>
-              {(dateFrom || dateTo) && (
-                <button className="ghost-btn sm" onClick={() => onDateRange('', '')}>
-                  清除
-                </button>
-              )}
-            </div>
-          </div>
-        )}
       </div>
+
+      <div className="tb-group tb-nav">
+        <button className="icon-btn" onClick={onBack} disabled={!canBack} title="后退 (Alt+← / 鼠标侧键)" aria-label="后退">
+          <Icon name="back" size={17} />
+        </button>
+        <button className="icon-btn" onClick={onForward} disabled={!canForward} title="前进 (Alt+→ / 鼠标侧键)" aria-label="前进">
+          <Icon name="forward" size={17} />
+        </button>
+        <button className="icon-btn" onClick={onUp} disabled={!canUp} title="上级目录 (Backspace)" aria-label="上级目录">
+          <Icon name="up" size={17} />
+        </button>
+      </div>
+
+      <nav className="crumbs" aria-label="当前位置">
+        {stack.length === 0 ? (
+          <span className="crumbs-empty">素材浏览器</span>
+        ) : (
+          stack.map((n, i) => {
+            const last = i === stack.length - 1
+            return (
+              <span key={n.path + i} className="crumb-wrap">
+                {i > 0 && (
+                  <span className="crumb-sep">
+                    <Icon name="chevron-right" size={13} />
+                  </span>
+                )}
+                <button
+                  className={`crumb${last ? ' last' : ''}`}
+                  onClick={() => !last && onCrumb(i)}
+                  title={n.path}
+                  disabled={last}
+                >
+                  {n.name}
+                </button>
+              </span>
+            )
+          })
+        )}
+      </nav>
 
       <div className="search">
         <button
@@ -251,51 +202,111 @@ export function Toolbar({
         >
           {SCOPE_LABEL[scope]}
         </button>
+        <Icon name="search" size={14} className="search-ico" />
         <input
           value={query}
           onChange={(e) => onQuery(e.target.value)}
-          placeholder={scope === 'dir' ? '筛选文件夹名' : '筛选文件名'}
+          placeholder={scope === 'dir' ? '筛选文件夹名' : scope === 'name' ? '筛选文件名' : '筛选文件名或目录'}
           spellCheck={false}
+          aria-label="搜索当前文件夹"
         />
         {query ? (
-          <button
-            onClick={() => onQuery('')}
-            style={{ color: 'var(--text-3)', fontSize: 13, lineHeight: 1, padding: '0 2px' }}
-          >
-            ×
+          <button className="search-clear" onClick={() => onQuery('')} aria-label="清空搜索">
+            <Icon name="close" size={13} />
           </button>
         ) : (
           <span className="kbd">Ctrl F</span>
         )}
       </div>
 
-      <div className="font-wrap" ref={fontRef}>
+      <div className="spacer" />
+
+      <label
+        className={`switch-check${recursive ? ' on' : ''}`}
+        title="显示当前目录及其所有子目录下的文件。切换到别的文件夹时会自动关闭"
+      >
+        <input type="checkbox" checked={recursive} onChange={onToggleRecursive} />
+        <span className="switch-track">
+          <span className="switch-thumb" />
+        </span>
+        <span className="switch-label">含子目录</span>
+      </label>
+
+      <div className="tb-wrap" ref={dateRef}>
         <button
-          className={`nav-btn${fontOpen ? ' active' : ''}`}
-          onClick={() => setFontOpen((v) => !v)}
-          title={`字号 ${customPct}%`}
+          className={`icon-btn${dateOpen ? ' active' : ''}${dateActive ? ' accent' : ''}`}
+          onClick={() => setDateOpen((v) => !v)}
+          title="按修改时间筛选"
+          aria-label="按修改时间筛选"
+          aria-expanded={dateOpen}
         >
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-            <path d="M3 13L6.6 3h1.6L11.8 13" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
-            <path d="M4.4 9.6h6.2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
-          </svg>
+          <Icon name="calendar" size={16} />
+          {dateActive && <span className="dot" />}
+        </button>
+
+        {dateOpen && (
+          <div className="popover date-pop">
+            <div className="pop-title">修改时间</div>
+            <div className="date-presets">
+              {presets.map((p) => (
+                <button
+                  key={p.label}
+                  className={`preset-btn${dateFrom === p.from && dateTo === p.to ? ' on' : ''}`}
+                  onClick={() => onDateRange(p.from, p.to)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <div className="date-row">
+              <span>开始</span>
+              <input type="date" value={dateFrom} onChange={(e) => onDateRange(e.target.value, dateTo)} />
+            </div>
+            <div className="date-row">
+              <span>截至</span>
+              <input type="date" value={dateTo} onChange={(e) => onDateRange(dateFrom, e.target.value)} />
+            </div>
+            <div className="date-foot">
+              <span className="date-hint">留空表示不限</span>
+              {dateActive && (
+                <button className="btn sm" onClick={() => onDateRange('', '')}>
+                  清除
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="tb-wrap" ref={fontRef}>
+        <button
+          className={`icon-btn${fontOpen ? ' active' : ''}`}
+          onClick={() => setFontOpen((v) => !v)}
+          title={`界面字号 ${customPct}%`}
+          aria-label="界面字号"
+          aria-expanded={fontOpen}
+        >
+          <Icon name="type" size={16} />
         </button>
 
         {fontOpen && (
           <div className="popover font-pop">
-            {FONTS.map((f) => (
-              <button
-                key={f.v}
-                className={`font-item${Math.abs(fontScale - f.v) < 0.005 ? ' on' : ''}`}
-                onClick={() => {
-                  onSetFont(f.v)
-                  setFontOpen(false)
-                }}
-              >
-                <span>{f.label}</span>
-                <span className="font-pct">{Math.round(f.v * 100)}%</span>
-              </button>
-            ))}
+            <div className="pop-title">界面字号</div>
+            <div className="font-list">
+              {FONTS.map((f) => (
+                <button
+                  key={f.v}
+                  className={`font-item${Math.abs(fontScale - f.v) < 0.005 ? ' on' : ''}`}
+                  onClick={() => {
+                    onSetFont(f.v)
+                    setFontOpen(false)
+                  }}
+                >
+                  <span>{f.label}</span>
+                  <span className="font-pct">{Math.round(f.v * 100)}%</span>
+                </button>
+              ))}
+            </div>
             <div className="font-sep" />
             <div className="font-custom">
               <span>自定义</span>
@@ -305,6 +316,7 @@ export function Toolbar({
                 max={160}
                 step={2}
                 value={customPct}
+                aria-label="自定义字号百分比"
                 onChange={(e) => onSetFont(Number(e.target.value) / 100)}
               />
               <span className="font-pct">{customPct}%</span>
@@ -314,36 +326,22 @@ export function Toolbar({
       </div>
 
       <button
-        className="nav-btn"
+        className={`icon-btn${bookmarked ? ' starred' : ''}`}
         onClick={onToggleBookmark}
         title={bookmarked ? '取消收藏当前文件夹' : '收藏当前文件夹'}
-        style={{ color: bookmarked ? '#f0b429' : undefined }}
+        aria-label={bookmarked ? '取消收藏当前文件夹' : '收藏当前文件夹'}
       >
-        <svg width="15" height="15" viewBox="0 0 16 16" fill={bookmarked ? 'currentColor' : 'none'}>
-          <path
-            d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8z"
-            stroke="currentColor"
-            strokeWidth="1.2"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <Icon name="star" size={16} filled={bookmarked} />
       </button>
 
-      <button className="nav-btn" onClick={onOpenSettings} title="设置">
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
-          <path
-            d="M10.6 2a3.1 3.1 0 0 0-2.9 4.2l-5 5a1.45 1.45 0 0 0 2 2l5-5A3.1 3.1 0 0 0 14 5.3l-1.85 1.85-1.3-.3-.3-1.3L12.4 3.6A3.1 3.1 0 0 0 10.6 2z"
-            stroke="currentColor"
-            strokeWidth="1.25"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
+      <button className="icon-btn" onClick={onOpenSettings} title="设置 (Ctrl+,)" aria-label="设置">
+        <Icon name="sliders" size={16} />
       </button>
 
-      <button className="ghost-btn" onClick={onOpenFolder}>
+      <button className="btn accent" onClick={onOpenFolder}>
+        <Icon name="folder-open" size={15} />
         打开文件夹
       </button>
-    </div>
+    </header>
   )
 }

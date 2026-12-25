@@ -6,9 +6,11 @@ import { FilterBar } from './components/FilterBar'
 import { Grid } from './components/Grid'
 import { Preview } from './components/Preview'
 import { ContextMenu, type MenuItem } from './components/ContextMenu'
-import { Settings } from './components/Settings'
+import { Settings, type SettingsTab } from './components/Settings'
+import { Icon } from './components/Icon'
 import type { SearchScope } from './components/Toolbar'
 import { formatSize, formatDate, naturalCompare } from './lib/fs'
+import { compileHidden, parseHiddenExts } from './lib/hidden'
 import {
   listDir,
   listRecursive,
@@ -52,7 +54,7 @@ function loadHiddenExts(): string[] {
   try {
     const raw = localStorage.getItem(HIDDEN_EXT_KEY)
     const arr = raw ? JSON.parse(raw) : []
-    return Array.isArray(arr) ? arr.map((x) => String(x).toLowerCase()) : []
+    return Array.isArray(arr) ? parseHiddenExts(arr.map((x) => String(x)).join(',')) : []
   } catch {
     return []
   }
@@ -93,14 +95,16 @@ export default function App() {
 
   const [query, setQuery] = useState('')
   const [filterExts, setFilterExts] = useState<Set<string>>(new Set())
-  const [sortKey, setSortKey] = useState<SortKey>('name')
-  const [sortDir, setSortDir] = useState<SortDir>('asc')
+  // 默认按修改时间倒序（最新的排前面）；文件夹的 mtime 是 0，并列时按名称升序兜底
+  const [sortKey, setSortKey] = useState<SortKey>('mtime')
+  const [sortDir, setSortDir] = useState<SortDir>('desc')
   const [cellSize, setCellSize] = useState(200)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [previewOpen, setPreviewOpen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [menu, setMenu] = useState<{ x: number; y: number; entry: Entry } | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('appearance')
   const [scope, setScope] = useState<SearchScope>('both')
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
@@ -112,6 +116,11 @@ export default function App() {
 
   const searchRef = useRef<HTMLInputElement | null>(null)
   const current = stack[stack.length - 1] ?? null
+
+  const openSettings = useCallback((tab: SettingsTab = 'appearance') => {
+    setSettingsTab(tab)
+    setSettingsOpen(true)
+  }, [])
 
   useEffect(() => {
     localStorage.setItem(HIDDEN_EXT_KEY, JSON.stringify(hiddenExts))
@@ -152,6 +161,7 @@ export default function App() {
       setSelectedId(null)
       setPreviewOpen(false)
       setStack(nextStack)
+      setEntries([])
       try {
         if (rec) {
           const r = await listRecursive(node.path, RECURSIVE_LIMIT, [])
@@ -190,14 +200,8 @@ export default function App() {
     [stack]
   )
 
-  const applyNode = useCallback(
-    (node: NavNode) => {
-      const next = buildStackFor(node)
-      loadDir(node, next, recursive)
-    },
-    [buildStackFor, loadDir, recursive]
-  )
-
+  // 切到别的文件夹一律回到「不含子目录」：含子目录是当前目录的临时视图状态，
+  // 不该被带到下一个文件夹去（收藏夹之间切换、面包屑、前进后退、上一级都算）
   const goTo = useCallback(
     (node: NavNode, record = true) => {
       if (current?.path === node.path) return
@@ -205,43 +209,47 @@ export default function App() {
         setBack((b) => [...b.slice(-49), { node: current, stack }])
         setFwd([])
       }
-      applyNode(node)
+      setRecursive(false)
+      loadDir(node, buildStackFor(node), false)
     },
-    [current, applyNode]
+    [current, buildStackFor, loadDir]
   )
 
   const goBack = useCallback(() => {
+    setRecursive(false)
     if (back.length > 0) {
       const h = back[back.length - 1]
       setBack((b) => b.slice(0, -1))
       if (current) setFwd((f) => [...f, { node: current, stack }])
-      loadDir(h.node, h.stack, recursive)
+      loadDir(h.node, h.stack, false)
       return
     }
     if (stack.length > 1) {
       const next = stack.slice(0, -1)
-      loadDir(next[next.length - 1], next, recursive)
+      loadDir(next[next.length - 1], next, false)
     }
-  }, [back, current, stack, loadDir, recursive])
+  }, [back, current, stack, loadDir])
 
   const goForward = useCallback(() => {
     if (fwd.length === 0) return
+    setRecursive(false)
     const h = fwd[fwd.length - 1]
     setFwd((f) => f.slice(0, -1))
     if (current) setBack((b) => [...b, { node: current, stack }])
-    loadDir(h.node, h.stack, recursive)
-  }, [fwd, current, stack, loadDir, recursive])
+    loadDir(h.node, h.stack, false)
+  }, [fwd, current, stack, loadDir])
 
   const goUp = useCallback(() => {
     if (stack.length < 2) return
+    setRecursive(false)
     const next = stack.slice(0, -1)
     const node = next[next.length - 1]
     if (current) {
       setBack((b) => [...b.slice(-49), { node: current, stack }])
       setFwd([])
     }
-    loadDir(node, next, recursive)
-  }, [stack, current, recursive, loadDir])
+    loadDir(node, next, false)
+  }, [stack, current, loadDir])
 
   const onCrumb = useCallback(
     (i: number) => {
@@ -260,6 +268,7 @@ export default function App() {
       setRoots([node])
       setEntries(listing.entries)
       setStack([node])
+      setRecursive(false)
       setBack([])
       setFwd([])
       setFilterExts(new Set())
@@ -287,6 +296,7 @@ export default function App() {
           return [node]
         })
         setStack([node])
+        setRecursive(false)
         setBack([])
         setFwd([])
         setEntries(listing.entries)
@@ -371,10 +381,9 @@ export default function App() {
     let alive = true
     ;(async () => {
       const { listen } = await import('@tauri-apps/api/event')
-      const un = await listen<string>('open-folder', (e) => {
+      unlisten = await listen<string>('open-folder', (e) => {
         if (alive && e.payload) openByPath(e.payload, true)
       })
-      unlisten = un
     })()
     return () => {
       alive = false
@@ -382,15 +391,16 @@ export default function App() {
     }
   }, [openByPath])
 
+  const hiddenMatch = useMemo(() => compileHidden(hiddenExts), [hiddenExts])
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     const extOn = filterExts.size > 0
-    const hide = new Set(hiddenExts)
     // 日期区间按本地时间算，含当天
     const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null
     const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null
     const list = entries.filter((e) => {
-      if (hide.size && e.kind === 'file' && hide.has(e.ext)) return false
+      if (e.kind === 'file' && hiddenMatch(e.ext)) return false
       // 时间范围只筛文件：目录一律保留，否则没法往下点
       if (e.kind === 'file') {
         if (fromMs !== null && e.mtime < fromMs) return false
@@ -415,28 +425,29 @@ export default function App() {
       else if (sortKey === 'mtime') r = a.mtime - b.mtime
       else if (sortKey === 'size') r = a.size - b.size
       else if (sortKey === 'ext') r = naturalCompare(a.ext, b.ext) || naturalCompare(a.name, b.name)
-      return sortDir === 'asc' ? r : -r
+      if (r !== 0) return sortDir === 'asc' ? r : -r
+      // 并列（文件夹 mtime 都是 0、大小一样的文件）统一按名称升序，顺序才稳定
+      return naturalCompare(a.name, b.name)
     }
     dirs.sort(cmp)
     files.sort(cmp)
     return [...dirs, ...files]
-  }, [entries, query, scope, filterExts, sortKey, sortDir, hiddenExts, dateFrom, dateTo])
+  }, [entries, query, scope, filterExts, sortKey, sortDir, hiddenMatch, dateFrom, dateTo])
 
   const counts = useMemo(() => {
     const m = new Map<string, number>()
-    const hide = new Set(hiddenExts)
     // 后缀计数必须跟时间筛选一致，否则筛完之后「共有多少张」是错的
     const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null
     const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null
     for (const e of entries) {
       if (e.kind !== 'file' || !e.ext) continue
-      if (hide.has(e.ext)) continue
+      if (hiddenMatch(e.ext)) continue
       if (fromMs !== null && e.mtime < fromMs) continue
       if (toMs !== null && e.mtime > toMs) continue
       m.set(e.ext, (m.get(e.ext) ?? 0) + 1)
     }
     return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24) as [string, number][]
-  }, [entries, hiddenExts, dateFrom, dateTo])
+  }, [entries, hiddenMatch, dateFrom, dateTo])
 
   const fileCount = useMemo(() => entries.filter((e) => e.kind === 'file').length, [entries])
   const selected = useMemo(
@@ -530,7 +541,7 @@ export default function App() {
             const r = await openInPhotoshop(e.id, psPath)
             if (!r.ok) {
               setNotice(r.error ?? '打开失败')
-              setSettingsOpen(true)
+              openSettings('ps')
             }
           },
         })
@@ -543,7 +554,7 @@ export default function App() {
     }
     items.push({ label: '复制路径', onClick: () => copyPath(e.id) })
     return items
-  }, [menu, goTo, copyPath, psPath])
+  }, [menu, goTo, copyPath, psPath, openSettings])
 
   useEffect(() => {
     if (!IS_TAURI) return
@@ -615,6 +626,11 @@ export default function App() {
       if (ev.ctrlKey && ev.key.toLowerCase() === 'b') {
         ev.preventDefault()
         setSidebarOpen((v) => !v)
+        return
+      }
+      if (ev.ctrlKey && ev.key === ',') {
+        ev.preventDefault()
+        openSettings('appearance')
         return
       }
       if (previewOpen) {
@@ -724,7 +740,7 @@ export default function App() {
         onToggleBookmark={toggleBookmark}
         scope={scope}
         onScope={setScope}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => openSettings('appearance')}
         dateFrom={dateFrom}
         dateTo={dateTo}
         onDateRange={(f, t) => {
@@ -752,30 +768,38 @@ export default function App() {
             bookmarks.length > 0 ? (
               <div className="home">
                 <div className="home-head">
-                  <div className="home-title">收藏</div>
-                  <button className="ghost-btn" onClick={openFolder}>
+                  <div>
+                    <div className="home-title">收藏夹</div>
+                    <div className="home-sub">选择一个收藏的文件夹开始浏览</div>
+                  </div>
+                  <button className="btn" onClick={openFolder}>
+                    <Icon name="folder-open" size={15} />
                     打开文件夹
                   </button>
                 </div>
                 <div className="home-grid">
                   {bookmarks.map((b) => (
                     <div key={b.path} className="home-card" onClick={() => openByPath(b.path)} title={b.path}>
-                      <div className="home-card-star">
-                        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-                          <path d="M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6L8 1.8z" />
-                        </svg>
+                      <div className="home-card-ico">
+                        <Icon name="folder" size={20} />
                       </div>
-                      <div className="home-card-name">{b.name}</div>
-                      <div className="home-card-path">{b.path}</div>
+                      <div className="home-card-text">
+                        <div className="home-card-name">{b.name}</div>
+                        <div className="home-card-path">{b.path}</div>
+                      </div>
+                      <span className="home-card-star" title="已收藏">
+                        <Icon name="star" size={14} filled />
+                      </span>
                       <button
                         className="home-card-del"
                         title="移除收藏"
+                        aria-label={`移除收藏 ${b.name}`}
                         onClick={(e) => {
                           e.stopPropagation()
                           setBookmarks((prev) => removeBookmark(prev, b.path))
                         }}
                       >
-                        ×
+                        <Icon name="close" size={13} />
                       </button>
                     </div>
                   ))}
@@ -785,22 +809,27 @@ export default function App() {
             ) : (
               <div className="empty">
                 <div className="empty-card">
-                  <div className="empty-title">选择一个素材文件夹</div>
+                  <div className="empty-ico">
+                    <Icon name="layers" size={26} />
+                  </div>
+                  <div className="empty-title">打开一个素材文件夹</div>
                   <div className="empty-desc">
-                    只读浏览，不会修改你的任何文件。
-                    <br />
-                    打开后在工具栏点星标即可加入收藏，下次从首页直接进入。
-                    <br />
-                    也可以把文件夹直接拖进窗口，或拖到程序图标上。
+                    只读浏览，不会改动你的任何文件。打开后点工具栏的星标即可收藏，下次从首页直接进入。
                   </div>
                   <button className="primary-btn" onClick={openFolder}>
+                    <Icon name="folder-open" size={15} />
                     打开文件夹
                   </button>
-                  {error && (
-                    <div style={{ marginTop: 16, fontSize: 12, color: 'var(--danger)' }}>
-                      {error}
-                    </div>
-                  )}
+                  <div className="empty-tips">
+                    <span>
+                      <kbd>Ctrl</kbd> <kbd>F</kbd> 搜索
+                    </span>
+                    <span>
+                      <kbd>Space</kbd> 预览
+                    </span>
+                    <span>也可把文件夹直接拖进窗口</span>
+                  </div>
+                  {error && <div className="empty-error">{error}</div>}
                 </div>
               </div>
             )
@@ -821,14 +850,30 @@ export default function App() {
               {error && <div className="banner danger">{error}</div>}
 
               {filtered.length === 0 ? (
-                <div className="empty">
-                  <div className="empty-card">
-                    <div className="empty-title">没有匹配的项目</div>
-                    <div className="empty-desc">
-                      {entries.length > 0 ? '试试清除筛选或搜索关键词' : '这个文件夹是空的'}
+                loading ? (
+                  <div className="empty">
+                    <div className="loading-state">
+                      <span className="spinner" />
+                      <span>正在读取文件夹…</span>
                     </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="empty">
+                    <div className="empty-card">
+                      <div className="empty-ico">
+                        <Icon name="search" size={24} />
+                      </div>
+                      <div className="empty-title">
+                        {entries.length > 0 ? '没有匹配的项目' : '这个文件夹是空的'}
+                      </div>
+                      <div className="empty-desc">
+                        {entries.length > 0
+                          ? '换个关键词，或清除后缀 / 时间筛选再试'
+                          : '里面没有可显示的文件或子文件夹'}
+                      </div>
+                    </div>
+                  </div>
+                )
               ) : (
                 <Grid
                   key={`${current?.path ?? 'root'}|${recursive ? 'r' : 'f'}`}
@@ -847,7 +892,8 @@ export default function App() {
                 </span>
                 <span className="sep" />
                 {recursive ? (
-                  <span style={{ color: 'var(--accent)' }}>
+                  <span className="status-rec">
+                    <Icon name="layers" size={12} />
                     含子目录 · {fileCount} 个文件
                   </span>
                 ) : (
@@ -903,6 +949,12 @@ export default function App() {
       {settingsOpen && (
         <Settings
           onClose={() => setSettingsOpen(false)}
+          tab={settingsTab}
+          onTab={setSettingsTab}
+          fontScale={fontScale}
+          onSetFont={setFontScale}
+          cellSize={cellSize}
+          onSetCellSize={setCellSize}
           bookmarks={bookmarks}
           hiddenExts={hiddenExts}
           onHiddenExts={setHiddenExts}

@@ -19,12 +19,45 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// 从命令行参数里挑出文件夹（把文件夹 / 快捷方式拖到 exe 图标上）
+fn collect_folder_args<I: Iterator<Item = String>>(args: I) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for a in args {
+        if a.starts_with('-') {
+            continue;
+        }
+        if std::path::Path::new(&a).is_dir() {
+            targets.push(a);
+            continue;
+        }
+        // 快捷方式拖到程序图标上：解析成真实目录
+        if let Some(real) = crate::commands::resolve_shortcut(a) {
+            if std::path::Path::new(&real).is_dir() {
+                targets.push(real);
+            }
+        }
+    }
+    targets
+}
+
 pub fn run() {
     tauri::Builder::default()
+        // 单实例插件必须第一个注册：再次启动 exe 时，第二个进程只把参数转交给已运行的实例就退出，
+        // 回调在已运行的那个实例里执行（哪怕它正缩在托盘里，也会被叫出来）
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            show_main(app);
+            // 这次启动带着文件夹（拖到 exe 图标上）的话，直接在已有窗口里打开
+            for folder in collect_folder_args(argv.into_iter().skip(1)) {
+                let _ = app.emit("open-folder", folder);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let handle = app.handle().clone();
+
+            // 缓存库的一次性索引迁移 + 总量统计放在后台线程，不挡窗口和首屏目录
+            std::thread::spawn(|| crate::cache::warm_up());
 
             // ---- 系统托盘 ----
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
@@ -72,22 +105,7 @@ pub fn run() {
             }
 
             // ---- 命令行参数（拖文件夹到 exe 图标上）----
-            let mut targets: Vec<String> = Vec::new();
-            for a in std::env::args().skip(1) {
-                if a.starts_with('-') {
-                    continue;
-                }
-                if std::path::Path::new(&a).is_dir() {
-                    targets.push(a);
-                    continue;
-                }
-                // 快捷方式拖到程序图标上：解析成真实目录
-                if let Some(real) = crate::commands::resolve_shortcut(a) {
-                    if std::path::Path::new(&real).is_dir() {
-                        targets.push(real);
-                    }
-                }
-            }
+            let mut targets: Vec<String> = collect_folder_args(std::env::args().skip(1));
             if targets.is_empty() {
                 if let Ok(folder) = std::env::var("ASSET_INITIAL_FOLDER") {
                     targets.push(folder);

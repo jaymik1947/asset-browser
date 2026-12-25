@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { Entry } from '../lib/types'
+import { groupOf, type Entry } from '../lib/types'
 import { useElementSize } from '../lib/hooks'
+import { Icon } from './Icon'
 import {
   getCachedThumb,
   loadThumb,
@@ -75,6 +76,7 @@ const Cell = memo(function Cell({
   const isDir = entry.kind === 'dir'
   const relDir =
     entry.rel && /[\\/]/.test(entry.rel) ? entry.rel.replace(/[\\/][^\\/]*$/, '') : ''
+  const group = isDir ? 'dir' : groupOf(entry.ext)
 
   return (
     <div
@@ -88,18 +90,22 @@ const Cell = memo(function Cell({
       }}
       title={relDir ? `${entry.name}\n${relDir}` : entry.name}
     >
-      <div className="cell-frame">
+      <div className={`cell-frame${thumb?.status === 'ok' || isDir ? ' filled' : ''}`}>
         {isDir ? (
-          <div className="folder-glyph" />
+          <div className="folder-tile">
+            <Icon name="folder" size={42} />
+          </div>
         ) : thumb?.status === 'ok' ? (
           <img className="cell-img" src={thumb.url} alt="" draggable={false} decoding="async" />
         ) : thumb ? (
-          <div className="cell-badge">
-            <div className="cell-glyph" />
-            <span>{entry.ext || 'file'}</span>
+          <div className={`cell-badge g-${group}`}>
+            <span className="cell-badge-ico">
+              <Icon name="file" size={28} />
+            </span>
+            <span className="cell-badge-ext">{entry.ext || 'file'}</span>
           </div>
         ) : (
-          <div className="cell-spinner" />
+          <div className="cell-skeleton" />
         )}
       </div>
       <div className={`cell-label${relDir ? ' has-rel' : ''}`}>
