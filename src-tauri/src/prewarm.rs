@@ -2,14 +2,17 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_FILES: usize = 200_000;
-const DEFAULT_WORKERS: usize = 4;
+const WRITER_CHANNEL_CAP: usize = 128;
+const WRITER_BATCH_SIZE: usize = 64;
+const WRITER_FLUSH_MS: u64 = 120;
 
 const OK_EXTS: &[&str] = &[
-    "psd", "psb", "jpg", "jpeg", "jfif", "png", "webp", "bmp", "gif", "ico", "tif", "tiff", "avif",
+    "psd", "psb", "jpg", "jpeg", "jfif", "png", "webp", "bmp", "gif", "ico", "tif", "tiff",
 ];
 
 const SKIP_DIRS: &[&str] = &[
@@ -19,6 +22,34 @@ const SKIP_DIRS: &[&str] = &[
     ".git",
     ".svn",
 ];
+
+fn default_workers() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+    (cpus / 2).clamp(4, 12)
+}
+
+#[cfg(windows)]
+fn lower_thread_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_thread_priority() {}
+
+struct WorkItem {
+    path: String,
+    key: String,
+}
 
 pub struct Ctl {
     running: AtomicBool,
@@ -47,7 +78,7 @@ fn ctl() -> &'static Arc<Ctl> {
             failed: AtomicUsize::new(0),
             path: Mutex::new(String::new()),
             roots: Mutex::new(Vec::new()),
-            workers: AtomicUsize::new(DEFAULT_WORKERS),
+            workers: AtomicUsize::new(default_workers()),
         })
     })
 }
@@ -81,15 +112,30 @@ pub fn status() -> Status {
     }
 }
 
-fn collect(root: &str, out: &mut Vec<String>, seen: &mut HashSet<String>, limit: usize) {
+fn collect(
+    root: &str,
+    existing: &HashSet<String>,
+    cancel: &AtomicBool,
+    out: &mut Vec<WorkItem>,
+    seen: &mut HashSet<String>,
+    total_found: &mut usize,
+    pre_skipped: &mut usize,
+    limit: usize,
+) {
     let mut stack: Vec<PathBuf> = vec![PathBuf::from(root)];
 
     while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let rd = match std::fs::read_dir(&dir) {
             Ok(r) => r,
             Err(_) => continue,
         };
         for item in rd.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let name = item.file_name().to_string_lossy().to_string();
             if name.starts_with('.') || SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 continue;
@@ -111,29 +157,57 @@ fn collect(root: &str, out: &mut Vec<String>, seen: &mut HashSet<String>, limit:
                 continue;
             }
             let full = p.to_string_lossy().to_string();
-            if seen.insert(full.to_lowercase()) {
-                out.push(full);
-                if out.len() >= limit {
-                    return;
+            if !seen.insert(full.to_lowercase()) {
+                continue;
+            }
+            *total_found += 1;
+
+            // 直接复用遍历拿到的 metadata 计算 key，省掉每个文件一次重复 stat
+            if let Ok(modified) = md.modified() {
+                if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                    let key = crate::cache::key_for(&full, dur.as_millis() as i64, md.len() as i64);
+                    if existing.contains(&key) {
+                        *pre_skipped += 1;
+                    } else {
+                        out.push(WorkItem { path: full, key });
+                    }
                 }
+            }
+            if *total_found >= limit {
+                return;
             }
         }
     }
 }
 
-/// 收集多个根目录的文件，跨目录去重（收藏夹之间可能有父子重叠）
-fn collect_many(roots: &[String], limit: usize) -> Vec<String> {
+/// 收集多个根目录的待生成文件，同时在内存中跳过已缓存 key 并跨目录去重
+fn collect_many(
+    roots: &[String],
+    limit: usize,
+    existing: &HashSet<String>,
+    cancel: &AtomicBool,
+) -> (Vec<WorkItem>, usize, usize) {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut total_found = 0usize;
+    let mut pre_skipped = 0usize;
     for r in roots {
-        collect(r, &mut out, &mut seen, limit);
-        if out.len() >= limit {
+        collect(
+            r,
+            existing,
+            cancel,
+            &mut out,
+            &mut seen,
+            &mut total_found,
+            &mut pre_skipped,
+            limit,
+        );
+        if total_found >= limit || cancel.load(Ordering::Relaxed) {
             break;
         }
     }
-    out
+    (out, total_found, pre_skipped)
 }
-
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -186,8 +260,7 @@ fn auto() -> &'static Arc<AutoCtl> {
                 continue;
             }
             c.last_run.store(now, Ordering::Relaxed);
-            // 复用预缓存流程：已缓存的会自动跳过，改动过的因 mtime 变化会被重建
-            let _ = start(paths, DEFAULT_WORKERS, 0);
+            let _ = start(paths, default_workers(), 0);
         });
         c
     })
@@ -234,8 +307,12 @@ pub fn start(paths: Vec<String>, workers: usize, limit: usize) -> Status {
         return status();
     }
 
-    let workers = workers.clamp(1, 16);
-    let cap = if limit == 0 { MAX_FILES } else { limit.min(MAX_FILES) };
+    let workers = workers.clamp(1, 24);
+    let cap = if limit == 0 {
+        MAX_FILES
+    } else {
+        limit.min(MAX_FILES)
+    };
 
     c.cancel.store(false, Ordering::Relaxed);
     c.paused.store(false, Ordering::Relaxed);
@@ -253,49 +330,104 @@ pub fn start(paths: Vec<String>, workers: usize, limit: usize) -> Status {
     c.running.store(true, Ordering::Relaxed);
 
     std::thread::spawn(move || {
-        let files = collect_many(&paths, cap);
-        c.total.store(files.len(), Ordering::Relaxed);
+        // 一次性读取已有缓存 key（走覆盖索引不读 BLOB），后续全部在内存中 O(1) 跳过
+        let existing = crate::cache::all_keys();
+        let (work_items, total_found, pre_skipped) =
+            collect_many(&paths, cap, &existing, &c.cancel);
+        drop(existing);
 
-        let files = Arc::new(files);
+        c.total.store(total_found, Ordering::Relaxed);
+        c.skipped.store(pre_skipped, Ordering::Relaxed);
+
+        if work_items.is_empty() || c.cancel.load(Ordering::Relaxed) {
+            c.running.store(false, Ordering::Relaxed);
+            c.paused.store(false, Ordering::Relaxed);
+            return;
+        }
+
+        let (tx, rx) = sync_channel::<(String, Vec<u8>)>(WRITER_CHANNEL_CAP);
+
+        // 单个写库线程按批提交事务，解码线程全程零 SQLite 锁竞争
+        let writer_handle = std::thread::spawn(move || {
+            lower_thread_priority();
+            let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(WRITER_BATCH_SIZE);
+            let flush = |b: &mut Vec<(String, Vec<u8>)>| {
+                if b.is_empty() {
+                    return;
+                }
+                let n = crate::cache::put_batch_disk_only(b);
+                b.clear();
+                if n > 0 {
+                    ctl().done.fetch_add(n, Ordering::Relaxed);
+                    let _ = crate::cache::evict_if_needed();
+                }
+            };
+
+            loop {
+                match rx.recv_timeout(Duration::from_millis(WRITER_FLUSH_MS)) {
+                    Ok(item) => {
+                        batch.push(item);
+                        if batch.len() >= WRITER_BATCH_SIZE {
+                            flush(&mut batch);
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        flush(&mut batch);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        flush(&mut batch);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let work_items = Arc::new(work_items);
         let cursor = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::new();
+        let spawn_n = workers.min(work_items.len());
+        let mut handles = Vec::with_capacity(spawn_n);
 
-        for _ in 0..workers {
-            let files = files.clone();
+        for _ in 0..spawn_n {
+            let items = work_items.clone();
             let cursor = cursor.clone();
-            handles.push(std::thread::spawn(move || loop {
-                let c = ctl();
-                if c.cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                while c.paused.load(Ordering::Relaxed) && !c.cancel.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(120));
-                }
-                if c.cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let i = cursor.fetch_add(1, Ordering::Relaxed);
-                if i >= files.len() {
-                    break;
-                }
-                let f = &files[i];
-                match crate::commands::ensure_cached(f) {
-                    Ok(true) => {
-                        c.skipped.fetch_add(1, Ordering::Relaxed);
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                lower_thread_priority();
+                loop {
+                    let c = ctl();
+                    if c.cancel.load(Ordering::Relaxed) {
+                        break;
                     }
-                    Ok(false) => {
-                        c.done.fetch_add(1, Ordering::Relaxed);
+                    while c.paused.load(Ordering::Relaxed) && !c.cancel.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(120));
                     }
-                    Err(_) => {
-                        c.failed.fetch_add(1, Ordering::Relaxed);
+                    if c.cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = cursor.fetch_add(1, Ordering::Relaxed);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let item = &items[i];
+                    match crate::commands::render_thumb_record(&item.path) {
+                        Ok(buf) => {
+                            if tx.send((item.key.clone(), buf)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            c.failed.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             }));
         }
+        drop(tx);
 
         for h in handles {
             let _ = h.join();
         }
+        let _ = writer_handle.join();
 
         let c = ctl();
         c.running.store(false, Ordering::Relaxed);

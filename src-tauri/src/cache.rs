@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -262,12 +262,35 @@ pub fn get(key: &str) -> Option<Vec<u8>> {
     Some(data)
 }
 
+#[allow(dead_code)]
 pub fn has(key: &str) -> bool {
     with_conn(|conn| {
-        conn.query_row("SELECT 1 FROM thumb WHERE key=?1", params![key], |_| Ok(()))
-            .is_ok()
+        let Ok(mut stmt) = conn.prepare_cached("SELECT 1 FROM thumb WHERE key=?1") else {
+            return false;
+        };
+        stmt.query_row(params![key], |_| Ok(())).is_ok()
     })
     .unwrap_or(false)
+}
+
+/// 批量读取已有缓存 key：走 idx_thumb_meta 覆盖索引（WITHOUT ROWID 二级索引内含主键 key），
+/// 全程不读 BLOB 页，供预生成阶段在内存中 O(1) 过滤已缓存文件。
+pub fn all_keys() -> HashSet<String> {
+    with_conn(|conn| {
+        let mut set = HashSet::new();
+        let sql = "SELECT key FROM thumb INDEXED BY idx_thumb_meta";
+        let fallback_sql = "SELECT key FROM thumb";
+        let res = conn.prepare_cached(sql).or_else(|_| conn.prepare_cached(fallback_sql));
+        if let Ok(mut stmt) = res {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for k in rows.flatten() {
+                    set.insert(k);
+                }
+            }
+        }
+        set
+    })
+    .unwrap_or_default()
 }
 
 pub fn put(key: &str, data: &[u8]) {
@@ -280,14 +303,58 @@ pub fn put(key: &str, data: &[u8]) {
 pub fn put_disk_only(key: &str, data: &[u8]) {
     let n = data.len() as i64;
     let _ = with_conn(|conn| {
-        let _ = conn.execute(
+        if let Ok(mut stmt) = conn.prepare_cached(
             "INSERT OR REPLACE INTO thumb(key,data,bytes,last_hit_at) VALUES(?1,?2,?3,?4)",
-            params![key, data, n, now_ms()],
-        );
+        ) {
+            let _ = stmt.execute(params![key, data, n, now_ms()]);
+        }
     });
     if TOTAL_BYTES.load(Ordering::Relaxed) >= 0 {
         TOTAL_BYTES.fetch_add(n, Ordering::Relaxed);
     }
+}
+
+/// 批量写入磁盘缓存（单事务 + 预编译语句），显著降低预生成时的 WAL 提交和锁争抢开销。
+pub fn put_batch_disk_only(items: &[(String, Vec<u8>)]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let ts = now_ms();
+    let mut written_bytes: i64 = 0;
+    let written = with_conn(|conn| {
+        if conn.execute_batch("BEGIN IMMEDIATE;").is_err() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let ok = (|| -> bool {
+            let Ok(mut stmt) = conn.prepare_cached(
+                "INSERT OR REPLACE INTO thumb(key,data,bytes,last_hit_at) VALUES(?1,?2,?3,?4)",
+            ) else {
+                return false;
+            };
+            for (key, data) in items {
+                let n = data.len() as i64;
+                if stmt.execute(params![key, data.as_slice(), n, ts]).is_err() {
+                    return false;
+                }
+                written_bytes += n;
+                count += 1;
+            }
+            conn.execute_batch("COMMIT;").is_ok()
+        })();
+        if !ok {
+            let _ = conn.execute_batch("ROLLBACK;");
+            written_bytes = 0;
+            return 0;
+        }
+        count
+    })
+    .unwrap_or(0);
+
+    if written_bytes > 0 && TOTAL_BYTES.load(Ordering::Relaxed) >= 0 {
+        TOTAL_BYTES.fetch_add(written_bytes, Ordering::Relaxed);
+    }
+    written
 }
 
 /// 已用量：优先读内存计数，未初始化时才查一次库。

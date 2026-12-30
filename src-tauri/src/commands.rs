@@ -323,34 +323,25 @@ fn cache_key_for(path: &str) -> Option<String> {
     })
 }
 
-fn store_thumb_bytes(key: &str, t: &crate::thumb::ThumbData) {
-    store_thumb_bytes_inner(key, t, true);
-}
-
-fn store_thumb_bytes_inner(key: &str, t: &crate::thumb::ThumbData, to_mem: bool) {
+pub fn pack_thumb_record(t: &crate::thumb::ThumbData) -> Vec<u8> {
     let mut buf = Vec::with_capacity(12 + t.jpeg.len());
     buf.extend_from_slice(&t.w.unwrap_or(0).to_le_bytes());
     buf.extend_from_slice(&t.h.unwrap_or(0).to_le_bytes());
     buf.extend_from_slice(&t.color_mode.unwrap_or(0).to_le_bytes());
     buf.extend_from_slice(&t.depth.unwrap_or(0).to_le_bytes());
     buf.extend_from_slice(&t.jpeg);
-    if to_mem {
-        crate::cache::put(key, &buf);
-    } else {
-        crate::cache::put_disk_only(key, &buf);
-    }
+    buf
 }
 
-/// 预生成用：只保证缓存里有，不生成 base64，省掉一次编码 + 一次解码
-pub fn ensure_cached(path: &str) -> Result<bool, ()> {
-    let key = cache_key_for(path).ok_or(())?;
-    if crate::cache::has(&key) {
-        return Ok(true);
-    }
+fn store_thumb_bytes(key: &str, t: &crate::thumb::ThumbData) {
+    let buf = pack_thumb_record(t);
+    crate::cache::put(key, &buf);
+}
+
+/// 预生成解码阶段用：无 metadata() 系统调用、无数据库锁，仅渲染并打包记录字节
+pub fn render_thumb_record(path: &str) -> Result<Vec<u8>, ()> {
     let t = crate::thumb::render_thumb(path, crate::cache::THUMB_SIZE).map_err(|_| ())?;
-    store_thumb_bytes_inner(&key, &t, false);
-    let _ = crate::cache::evict_if_needed();
-    Ok(false)
+    Ok(pack_thumb_record(&t))
 }
 
 fn thumb_cached(path: &str, size: u32) -> crate::thumb::ThumbResult {

@@ -25,6 +25,7 @@ serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff", "ico"] }
 base64 = "0.22"
 jpeg-decoder = { version = "0.3", default-features = false }
+fast_image_resize = "5"
 tokio = { version = "1", features = ["sync"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 blake3 = "1"
