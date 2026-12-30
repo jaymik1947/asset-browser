@@ -1,4 +1,5 @@
 import type { SortDir, SortKey } from '../lib/types'
+import type { ViewMode } from '../lib/timeline'
 import { Icon } from './Icon'
 
 interface Props {
@@ -10,7 +11,15 @@ interface Props {
   sortKey: SortKey
   sortDir: SortDir
   onSort: (k: SortKey) => void
+  viewMode: ViewMode
+  onViewMode: (m: ViewMode) => void
 }
+
+const VIEWS: { mode: ViewMode; label: string; title: string }[] = [
+  { mode: 'grid', label: '全部', title: '全部素材网格（Ctrl+滚轮可缩放并进入按月/按年视图）' },
+  { mode: 'month', label: '月', title: '按月分类浏览' },
+  { mode: 'year', label: '年', title: '按年分类浏览' },
+]
 
 const SORTS: { key: SortKey; label: string }[] = [
   { key: 'mtime', label: '时间' },
@@ -28,6 +37,8 @@ export function FilterBar({
   sortKey,
   sortDir,
   onSort,
+  viewMode,
+  onViewMode,
 }: Props) {
   const active = filterExts.size > 0
 
@@ -50,6 +61,23 @@ export function FilterBar({
             <span className="count">{n}</span>
           </button>
         ))}
+      </div>
+
+      <div className="viewsel" role="group" aria-label="视图模式">
+        {VIEWS.map((v) => {
+          const on = viewMode === v.mode
+          return (
+            <button
+              key={v.mode}
+              className={`view-item${on ? ' on' : ''}`}
+              onClick={() => onViewMode(v.mode)}
+              title={v.title}
+              aria-pressed={on}
+            >
+              {v.label}
+            </button>
+          )
+        })}
       </div>
 
       <div className="sortsel" role="group" aria-label="排序方式">

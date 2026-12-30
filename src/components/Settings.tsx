@@ -496,7 +496,7 @@ export function Settings({
                   <div className="set-group-title">网格</div>
                   <Row
                     label="缩略图大小"
-                    desc="控制每格缩略图的边长，越小一屏放得越多。也可以直接在网格里按住 Ctrl 滚动滚轮切换。"
+                    desc="控制每格缩略图的边长，越小一屏放得越多。按住 Ctrl 滚动滚轮可连续缩放，继续缩小可进入按月 / 按年分类视图。"
                   >
                     <div className="seg">
                       {CELL_PRESETS.map((c) => (
@@ -903,7 +903,7 @@ export function Settings({
                       ['← / →', '预览时切换上一张 / 下一张'],
                       ['Backspace', '返回上一级目录'],
                       ['Alt + ← / →', '后退 / 前进（也支持鼠标侧键）'],
-                      ['Ctrl + 滚轮', '放大 / 缩小缩略图'],
+                      ['Ctrl + 滚轮', '缩放缩略图 / 切换按月、按年分类'],
                       ['Esc', '清空搜索 / 清除筛选 / 关闭浮层'],
                     ].map(([k, d]) => (
                       <div key={k} className="keys-row">

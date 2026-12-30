@@ -4,6 +4,7 @@ import { Sidebar } from './components/Sidebar'
 import { Toolbar } from './components/Toolbar'
 import { FilterBar } from './components/FilterBar'
 import { Grid } from './components/Grid'
+import { TimelineView } from './components/TimelineView'
 import { Preview } from './components/Preview'
 import { ContextMenu, type MenuItem } from './components/ContextMenu'
 import { Settings, type SettingsTab } from './components/Settings'
@@ -11,6 +12,13 @@ import { Icon } from './components/Icon'
 import type { SearchScope } from './components/Toolbar'
 import { formatSize, formatDate, naturalCompare } from './lib/fs'
 import { compileHidden, parseHiddenExts } from './lib/hidden'
+import {
+  buildTimeline,
+  type TimelineSection,
+  type ViewMode,
+  type ZoomAnchor,
+} from './lib/timeline'
+import { captureFlipSnapshot } from './lib/flip'
 import {
   listDir,
   listRecursive,
@@ -99,6 +107,12 @@ export default function App() {
   const [sortKey, setSortKey] = useState<SortKey>('mtime')
   const [sortDir, setSortDir] = useState<SortDir>('desc')
   const [cellSize, setCellSize] = useState(200)
+  const [viewMode, setViewMode] = useState<ViewMode>('grid')
+  const [zoomAnchor, setZoomAnchor] = useState<ZoomAnchor | null>(null)
+  const [zoomTargetId, setZoomTargetId] = useState<string | null>(null)
+  const [gridScrollToId, setGridScrollToId] = useState<string | null>(null)
+  const [monthScrollToKey, setMonthScrollToKey] = useState<string | null>(null)
+  const [zoomHud, setZoomHud] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [previewOpen, setPreviewOpen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(true)
@@ -115,7 +129,37 @@ export default function App() {
   )
 
   const searchRef = useRef<HTMLInputElement | null>(null)
+  const anchorSeqRef = useRef(0)
+  const pointerSessionRef = useRef<{
+    entryId: string
+    ratioY: number
+    x: number
+    y: number
+    at: number
+  } | null>(null)
+  const zoomHudTimerRef = useRef(0)
+  const zoomTargetTimerRef = useRef(0)
+  const wheelStateRef = useRef({ acc: 0, lastAt: 0, cooldownUntil: 0 })
   const current = stack[stack.length - 1] ?? null
+
+  const showZoomHud = useCallback((label: string) => {
+    setZoomHud(label)
+    window.clearTimeout(zoomHudTimerRef.current)
+    zoomHudTimerRef.current = window.setTimeout(() => setZoomHud(null), 1100)
+  }, [])
+
+  const flashZoomTarget = useCallback((id: string) => {
+    setZoomTargetId(id)
+    window.clearTimeout(zoomTargetTimerRef.current)
+    zoomTargetTimerRef.current = window.setTimeout(() => setZoomTargetId(null), 950)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(zoomHudTimerRef.current)
+      window.clearTimeout(zoomTargetTimerRef.current)
+    }
+  }, [])
 
   const openSettings = useCallback((tab: SettingsTab = 'appearance') => {
     setSettingsTab(tab)
@@ -159,6 +203,11 @@ export default function App() {
       setError(null)
       setNotice(null)
       setSelectedId(null)
+      setZoomAnchor(null)
+      setZoomTargetId(null)
+      pointerSessionRef.current = null
+      setGridScrollToId(null)
+      setMonthScrollToKey(null)
       setPreviewOpen(false)
       setStack(nextStack)
       setEntries([])
@@ -274,6 +323,11 @@ export default function App() {
       setFilterExts(new Set())
       setQuery('')
       setSelectedId(null)
+      setZoomAnchor(null)
+      setZoomTargetId(null)
+      pointerSessionRef.current = null
+      setGridScrollToId(null)
+      setMonthScrollToKey(null)
       setError(null)
       setNotice(null)
       if (listing.error) setError(listing.error)
@@ -302,6 +356,11 @@ export default function App() {
         setEntries(listing.entries)
         setFilterExts(new Set())
         setSelectedId(null)
+        setZoomAnchor(null)
+        setZoomTargetId(null)
+        pointerSessionRef.current = null
+        setGridScrollToId(null)
+        setMonthScrollToKey(null)
         if (listing.error) setError(listing.error)
         else localStorage.setItem(LAST_FOLDER_KEY, folder)
       } catch (e: any) {
@@ -472,12 +531,208 @@ export default function App() {
     }
   }
 
+  const timeline = useMemo(
+    () => buildTimeline(filtered, sortKey === 'mtime' ? sortDir : 'desc'),
+    [filtered, sortKey, sortDir]
+  )
+
+  const navList = viewMode === 'grid' ? filtered : timeline.orderedFiles
+
   const stepPreview = (delta: number) => {
     if (!selected) return
-    const i = filtered.findIndex((e) => e.id === selected.id)
-    const next = filtered[i + delta]
+    const i = navList.findIndex((e) => e.id === selected.id)
+    const next = navList[i + delta]
     if (next && next.kind === 'file') setSelectedId(next.id)
   }
+
+  const handleAnchorConsumed = useCallback(() => setZoomAnchor(null), [])
+  const handleGridScrollConsumed = useCallback(() => setGridScrollToId(null), [])
+  const handleMonthScrollConsumed = useCallback(() => setMonthScrollToKey(null), [])
+
+  const captureAnchor = useCallback(
+    (clientX?: number, clientY?: number): ZoomAnchor | null => {
+      const scroller = document.querySelector<HTMLElement>('[data-zoom-scroll]')
+      if (!scroller) return null
+      const rect = scroller.getBoundingClientRect()
+      const now = performance.now()
+
+      if (clientX != null && clientY != null) {
+        const prev = pointerSessionRef.current
+        if (
+          prev &&
+          now - prev.at < 3000 &&
+          Math.hypot(clientX - prev.x, clientY - prev.y) < 16 &&
+          filtered.some((e) => e.id === prev.entryId)
+        ) {
+          // 实时校验 DOM：滚动条变化后原锚点仍需在光标纵向 ±48px 内，避免滚动后缩放瞬移回旧图
+          let prevEl: HTMLElement | null = null
+          for (const el of scroller.querySelectorAll<HTMLElement>('[data-entry-id]')) {
+            if (el.dataset.entryId === prev.entryId) {
+              prevEl = el
+              break
+            }
+          }
+          if (prevEl) {
+            const pr = prevEl.getBoundingClientRect()
+            if (clientY >= pr.top - 48 && clientY <= pr.bottom + 48) {
+              prev.at = now
+              const offsetY = Math.max(0, Math.min(rect.height, clientY - rect.top))
+              return {
+                entryId: prev.entryId,
+                clientX,
+                offsetY,
+                ratioY: prev.ratioY,
+                seq: ++anchorSeqRef.current,
+              }
+            }
+          }
+          pointerSessionRef.current = null
+        }
+
+        let hitEl: HTMLElement | null = null
+        const stackEls = document.elementsFromPoint(clientX, clientY)
+        for (const node of stackEls) {
+          if (node instanceof HTMLElement && node.dataset.entryId && scroller.contains(node)) {
+            hitEl = node
+            break
+          }
+        }
+
+        if (!hitEl) {
+          const all = scroller.querySelectorAll<HTMLElement>('[data-entry-id]')
+          let bestDist = Infinity
+          for (const el of all) {
+            const r = el.getBoundingClientRect()
+            const dx = Math.max(0, r.left - clientX, clientX - r.right)
+            const dy = Math.max(0, r.top - clientY, clientY - r.bottom)
+            // 纵向权重更高：悬停短行右侧空白时优先锁住同一行，不跳到上一行
+            const dist = dy * 12 + dx
+            if (dist < bestDist) {
+              bestDist = dist
+              hitEl = el
+            }
+          }
+        }
+
+        if (!hitEl?.dataset.entryId) return null
+        const r = hitEl.getBoundingClientRect()
+        const insideY = clientY >= r.top && clientY <= r.bottom
+        const ratioY = insideY
+          ? Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height)))
+          : 0.5
+        const offsetY = insideY
+          ? Math.max(0, Math.min(rect.height, clientY - rect.top))
+          : Math.max(0, Math.min(rect.height, r.top + r.height / 2 - rect.top))
+        const entryId = hitEl.dataset.entryId
+        pointerSessionRef.current = { entryId, ratioY, x: clientX, y: clientY, at: now }
+        return {
+          entryId,
+          clientX,
+          offsetY,
+          ratioY,
+          seq: ++anchorSeqRef.current,
+        }
+      }
+
+      // 无鼠标坐标（按钮/设置面板触发）：优先锁定视口内已选中的项，否则取视口中心项
+      const all = scroller.querySelectorAll<HTMLElement>('[data-entry-id]')
+      if (all.length === 0) return null
+
+      if (selectedId) {
+        for (const el of all) {
+          if (el.dataset.entryId !== selectedId) continue
+          const r = el.getBoundingClientRect()
+          if (r.bottom >= rect.top && r.top <= rect.bottom) {
+            const offsetY = Math.max(0, Math.min(rect.height, r.top + r.height / 2 - rect.top))
+            pointerSessionRef.current = null
+            return {
+              entryId: selectedId,
+              offsetY,
+              ratioY: 0.5,
+              seq: ++anchorSeqRef.current,
+            }
+          }
+          break
+        }
+      }
+
+      const cx = rect.left + rect.width / 2
+      const cy = rect.top + rect.height / 2
+      let bestEl: HTMLElement | null = null
+      let bestDist = Infinity
+      for (const el of all) {
+        const r = el.getBoundingClientRect()
+        if (r.bottom < rect.top || r.top > rect.bottom) continue
+        const dx = r.left + r.width / 2 - cx
+        const dy = r.top + r.height / 2 - cy
+        const dist = dy * dy * 4 + dx * dx
+        if (dist < bestDist) {
+          bestDist = dist
+          bestEl = el
+        }
+      }
+
+      if (!bestEl?.dataset.entryId) return null
+      const r = bestEl.getBoundingClientRect()
+      const offsetY = Math.max(0, Math.min(rect.height, r.top + r.height / 2 - rect.top))
+      pointerSessionRef.current = null
+      return {
+        entryId: bestEl.dataset.entryId,
+        offsetY,
+        ratioY: 0.5,
+        seq: ++anchorSeqRef.current,
+      }
+    },
+    [filtered, selectedId]
+  )
+
+  const handleJumpSection = useCallback(
+    (section: TimelineSection) => {
+      setZoomAnchor(null)
+      pointerSessionRef.current = null
+      if (viewMode === 'year') {
+        setGridScrollToId(null)
+        setMonthScrollToKey(`year:${section.key}`)
+        setViewMode('month')
+      } else if (viewMode === 'month') {
+        if (sortKey !== 'mtime') {
+          setSortKey('mtime')
+          setSortDir('desc')
+        }
+        setMonthScrollToKey(null)
+        setGridScrollToId(section.items[0]?.id ?? null)
+        setViewMode('grid')
+      }
+    },
+    [viewMode, sortKey]
+  )
+
+  const handleSwitchViewMode = useCallback(
+    (nextMode: ViewMode) => {
+      if (nextMode === viewMode) return
+      const anchor = captureAnchor()
+      setGridScrollToId(null)
+      setMonthScrollToKey(null)
+      if (anchor) {
+        const rank = (m: ViewMode) => (m === 'year' ? 0 : m === 'month' ? 1 : 2)
+        const dir: 1 | -1 = rank(nextMode) > rank(viewMode) ? 1 : -1
+        const scroller = document.querySelector<HTMLElement>('[data-zoom-scroll]')
+        const sr = scroller?.getBoundingClientRect()
+        const flip = scroller
+          ? captureFlipSnapshot(
+              scroller,
+              dir,
+              sr ? sr.left + sr.width / 2 : 0,
+              sr ? sr.top + sr.height / 2 : 0,
+              anchor.seq
+            )
+          : null
+        setZoomAnchor({ ...anchor, flip })
+      }
+      setViewMode(nextMode)
+    },
+    [viewMode, captureAnchor]
+  )
 
   const onOpenEntry = useCallback(
     (e: Entry) => {
@@ -702,19 +957,95 @@ export default function App() {
   }, [goBack, goForward])
 
   useEffect(() => {
+    const GRID_SIZES = [148, 172, 200, 232, 268, 320]
+    const LADDER: ({ mode: 'year' } | { mode: 'month' } | { mode: 'grid'; size: number })[] = [
+      { mode: 'year' },
+      { mode: 'month' },
+      ...GRID_SIZES.map((size) => ({ mode: 'grid' as const, size })),
+    ]
+    const LABELS = [
+      '按年分类',
+      '按月分类',
+      '小 · 148',
+      '较紧凑 · 172',
+      '中 · 200',
+      '较大 · 232',
+      '大 · 268',
+      '超大 · 320',
+    ]
+
     const onWheel = (ev: WheelEvent) => {
-      if (!ev.ctrlKey) return
+      if (!ev.ctrlKey) {
+        // 普通滚动后立即重置鼠标缩放会话，避免再缩放时跳回旧锚点
+        pointerSessionRef.current = null
+        return
+      }
       ev.preventDefault()
-      setCellSize((s) => {
-        const steps = [148, 200, 268]
-        const i = steps.indexOf(s)
-        const ni = ev.deltaY > 0 ? Math.max(0, i - 1) : Math.min(steps.length - 1, i + 1)
-        return steps[ni]
-      })
+      if (settingsOpen || previewOpen || !current) return
+
+      const now = performance.now()
+      const ws = wheelStateRef.current
+      if (now < ws.cooldownUntil) return
+
+      if (now - ws.lastAt > 180 || (ws.acc !== 0 && Math.sign(ws.acc) !== Math.sign(ev.deltaY))) {
+        ws.acc = 0
+      }
+      ws.lastAt = now
+      ws.acc += ev.deltaY
+      if (Math.abs(ws.acc) < 30) return
+
+      const dir: 1 | -1 = ws.acc > 0 ? -1 : 1
+      ws.acc = 0
+
+      let idx = 4
+      if (viewMode === 'year') idx = 0
+      else if (viewMode === 'month') idx = 1
+      else {
+        let best = 0
+        let bestDiff = Infinity
+        for (let i = 0; i < GRID_SIZES.length; i++) {
+          const d = Math.abs(GRID_SIZES[i] - cellSize)
+          if (d < bestDiff) {
+            bestDiff = d
+            best = i
+          }
+        }
+        idx = best + 2
+      }
+
+      const ni = Math.max(0, Math.min(LADDER.length - 1, idx + dir))
+      if (ni === idx) {
+        showZoomHud(LABELS[ni])
+        return
+      }
+
+      const next = LADDER[ni]
+      const crossingMode = next.mode !== viewMode
+      ws.cooldownUntil = now + (crossingMode ? 90 : 50)
+
+      const anchor = captureAnchor(ev.clientX, ev.clientY)
+      setGridScrollToId(null)
+      setMonthScrollToKey(null)
+      if (anchor) {
+        const scroller = document.querySelector<HTMLElement>('[data-zoom-scroll]')
+        const flip = scroller
+          ? captureFlipSnapshot(scroller, dir, ev.clientX, ev.clientY, anchor.seq)
+          : null
+        setZoomAnchor({ ...anchor, flip })
+        flashZoomTarget(anchor.entryId)
+      }
+
+      if (next.mode === 'grid') {
+        setCellSize(next.size)
+        setViewMode('grid')
+      } else {
+        setViewMode(next.mode)
+      }
+      showZoomHud(LABELS[ni])
     }
     window.addEventListener('wheel', onWheel, { passive: false })
     return () => window.removeEventListener('wheel', onWheel)
-  }, [])
+  }, [current, previewOpen, settingsOpen, viewMode, cellSize, captureAnchor, showZoomHud, flashZoomTarget])
 
   return (
     <div className="app">
@@ -844,6 +1175,8 @@ export default function App() {
                 sortKey={sortKey}
                 sortDir={sortDir}
                 onSort={onSort}
+                viewMode={viewMode}
+                onViewMode={handleSwitchViewMode}
               />
 
               {notice && <div className="banner warn">{notice}</div>}
@@ -874,16 +1207,43 @@ export default function App() {
                     </div>
                   </div>
                 )
+              ) : viewMode === 'month' || viewMode === 'year' ? (
+                <TimelineView
+                  key={`${current?.path ?? 'root'}|${recursive ? 'r' : 'f'}|tl`}
+                  mode={viewMode}
+                  timeline={timeline}
+                  selectedId={selectedId}
+                  zoomAnchor={zoomAnchor}
+                  zoomTargetId={zoomTargetId}
+                  onAnchorConsumed={handleAnchorConsumed}
+                  scrollToKey={monthScrollToKey}
+                  onScrollConsumed={handleMonthScrollConsumed}
+                  onSelect={handleSelect}
+                  onOpen={onOpenEntry}
+                  onContextMenu={handleContextMenu}
+                  onJumpSection={handleJumpSection}
+                />
               ) : (
                 <Grid
                   key={`${current?.path ?? 'root'}|${recursive ? 'r' : 'f'}`}
                   items={filtered}
                   cellSize={cellSize}
                   selectedId={selectedId}
+                  zoomAnchor={zoomAnchor}
+                  zoomTargetId={zoomTargetId}
+                  onAnchorConsumed={handleAnchorConsumed}
+                  scrollToId={gridScrollToId}
+                  onScrollConsumed={handleGridScrollConsumed}
                   onSelect={handleSelect}
                   onOpen={onOpenEntry}
                   onContextMenu={handleContextMenu}
                 />
+              )}
+
+              {zoomHud && (
+                <div className="zoom-hud" aria-live="polite">
+                  {zoomHud}
+                </div>
               )}
 
               <div className="statusbar">
@@ -927,7 +1287,7 @@ export default function App() {
                     )}
                   </>
                 )}
-                <span className="status-hint">空格预览 · ← → 切换 · 侧键返回 · Ctrl+滚轮 缩放</span>
+                <span className="status-hint">空格预览 · ← → 切换 · 侧键返回 · Ctrl+滚轮 缩放/年月</span>
               </div>
             </>
           )}
@@ -954,7 +1314,12 @@ export default function App() {
           fontScale={fontScale}
           onSetFont={setFontScale}
           cellSize={cellSize}
-          onSetCellSize={setCellSize}
+          onSetCellSize={(v) => {
+            const anchor = captureAnchor()
+            if (anchor) setZoomAnchor(anchor)
+            setCellSize(v)
+            setViewMode('grid')
+          }}
           bookmarks={bookmarks}
           hiddenExts={hiddenExts}
           onHiddenExts={setHiddenExts}

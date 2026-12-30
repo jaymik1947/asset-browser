@@ -1,15 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 export function useElementSize<T extends HTMLElement>() {
   const ref = useRef<T | null>(null)
   const [size, setSize] = useState({ w: 0, h: 0 })
+
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const w = el.clientWidth
+    const h = el.clientHeight
+    if (w > 0 || h > 0) {
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
+    }
+  }, [])
 
   useEffect(() => {
     const el = ref.current
     if (!el) return
     const ro = new ResizeObserver((entries) => {
       const r = entries[0].contentRect
-      setSize({ w: r.width, h: r.height })
+      const w = r.width
+      const h = r.height
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }))
     })
     ro.observe(el)
     return () => ro.disconnect()
